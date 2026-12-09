@@ -5,7 +5,15 @@ __pycache__/
 
 # C extensions
 *.so
-
+#
+.env
+__pycache__/
+*.pyc
+*.db
+*.db-shm
+*.db-wal
+faiss_index/
+documents/
 # Distribution / packaging
 .Python
 build/

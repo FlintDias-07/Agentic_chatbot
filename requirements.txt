@@ -1,0 +1,14 @@
+streamlit>=1.43.0
+langgraph
+langchain-core
+langchain-google-genai
+langchain-openrouter
+langgraph-checkpoint-sqlite
+langchain-tavily
+langchain-community
+langchain-text-splitters
+pypdf
+faiss-cpu
+requests
+numexpr
+python-dotenv
