@@ -12,3 +12,6 @@ faiss-cpu
 requests
 numexpr
 python-dotenv
+fastapi 
+uvicorn
+python-multipart

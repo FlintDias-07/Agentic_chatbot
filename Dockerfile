@@ -13,13 +13,13 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application source files
-COPY backend.py frontend.py ./
+COPY backend.py api.py ./
 
-# Create persistent storage directories for SQLite and FAISS
+# Create storage directories for FAISS and uploaded PDFs
 RUN mkdir -p /app/data /app/faiss_index /app/documents
 
-EXPOSE 8501
+EXPOSE 8000
 
-HEALTHCHECK CMD curl --fail http://localhost:8501/_stcore/health || exit 1
+HEALTHCHECK CMD curl --fail http://localhost:${PORT:-8000}/health || exit 1
 
-ENTRYPOINT ["streamlit", "run", "frontend.py", "--server.port=8501", "--server.address=0.0.0.0"]
+CMD ["sh", "-c", "uvicorn api:app --host 0.0.0.0 --port ${PORT:-8000}"]

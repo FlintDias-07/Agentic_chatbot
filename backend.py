@@ -301,3 +301,106 @@ def retrieve_all_threads() -> list[str]:
         if tid not in all_threads:
             all_threads.append(tid)
     return all_threads
+
+# =========================================================
+# 5. THREAD METADATA (TITLES & DELETION)
+# =========================================================
+conn.execute(
+    """
+    CREATE TABLE IF NOT EXISTS thread_meta (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """
+)
+conn.commit()
+
+
+def get_thread_title(thread_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT title FROM thread_meta WHERE thread_id = ?",
+        (thread_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def save_thread_title(thread_id: str, title: str) -> None:
+    clean_title = title.strip().strip('"').strip("'")[:60] or "New Chat"
+    conn.execute(
+        """
+        INSERT INTO thread_meta (thread_id, title, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(thread_id) DO UPDATE SET
+            title = excluded.title,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (thread_id, clean_title),
+    )
+    conn.commit()
+
+
+def touch_thread(thread_id: str) -> None:
+    conn.execute(
+        "UPDATE thread_meta SET updated_at = CURRENT_TIMESTAMP WHERE thread_id = ?",
+        (thread_id,),
+    )
+    conn.commit()
+
+
+def generate_thread_title(user_message: str) -> str:
+    """Generate a concise 3-5 word title using the lightweight model."""
+    prompt = (
+        "Summarize the following user message into a concise 3 to 5 word chat title. "
+        "Do not use quotes, punctuation, or markdown.\n\n"
+        f"Message: {user_message[:300]}"
+    )
+    try:
+        resp = gemini_lite.invoke(prompt)
+        content = resp.content
+        if isinstance(content, list):
+            content = "".join(
+                b.get("text", "") for b in content if isinstance(b, dict)
+            )
+        title = str(content).strip().strip('"').strip("'")
+        return title[:60] if title else user_message[:35].strip()
+    except Exception:
+        return user_message[:35].strip() + ("..." if len(user_message) > 35 else "")
+
+
+def retrieve_all_threads_with_titles() -> list[dict]:
+    """Returns threads ordered with most recently active first."""
+    all_ids = retrieve_all_threads()
+    meta_rows = conn.execute(
+        "SELECT thread_id, title, updated_at FROM thread_meta"
+    ).fetchall()
+    meta_map = {row[0]: {"title": row[1], "updated_at": row[2]} for row in meta_rows}
+
+    result = []
+    for tid in all_ids:
+        if tid in meta_map:
+            result.append({
+                "id": tid,
+                "title": meta_map[tid]["title"],
+                "updated_at": meta_map[tid]["updated_at"],
+            })
+        else:
+            result.append({
+                "id": tid,
+                "title": f"Chat {tid[:8]}",
+                "updated_at": "",
+            })
+
+    result.sort(key=lambda x: x["updated_at"] or "", reverse=True)
+    return result
+
+
+def delete_thread_data(thread_id: str) -> None:
+    """Deletes LangGraph checkpoints, writes, and metadata for a thread."""
+    conn.execute("DELETE FROM thread_meta WHERE thread_id = ?", (thread_id,))
+    for table in ("checkpoints", "checkpoint_writes", "writes"):
+        try:
+            conn.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
