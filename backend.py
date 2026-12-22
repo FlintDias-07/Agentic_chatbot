@@ -1,31 +1,39 @@
 import itertools
 import os
-import sqlite3
 import numexpr as ne
+import psycopg
 import requests
 from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.vectorstores import FAISS
 from langchain_core.messages import SystemMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_openrouter import ChatOpenRouter
+from langchain_postgres import PGVector
 from langchain_tavily import TavilySearch
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import MessagesState, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt
+from psycopg.rows import dict_row
 
 load_dotenv()
 
 assert os.getenv("GOOGLE_API_KEY"), "GOOGLE_API_KEY is missing from .env!"
 assert os.getenv("OPENROUTER_API_KEY"), "OPENROUTER_API_KEY is missing from .env!"
 
+RAW_DB_URL = os.getenv("DATABASE_URL", "").strip()
+assert RAW_DB_URL, "DATABASE_URL is missing from .env!"
+
+# langchain-postgres PGVector requires the postgresql+psycopg:// scheme
+PGVECTOR_CONN = RAW_DB_URL.replace("postgres://", "postgresql+psycopg://", 1)
+if PGVECTOR_CONN.startswith("postgresql://"):
+    PGVECTOR_CONN = PGVECTOR_CONN.replace("postgresql://", "postgresql+psycopg://", 1)
+
 # =========================================================
-# 1. EMBEDDINGS & PERSISTENT FAISS VECTOR STORE SETUP
+# 1. EMBEDDINGS & SUPABASE PGVECTOR STORE SETUP
 # =========================================================
-FAISS_INDEX_DIR = "faiss_index"
 DOCS_DIR = "documents"
 os.makedirs(DOCS_DIR, exist_ok=True)
 
@@ -34,17 +42,16 @@ embeddings = GoogleGenerativeAIEmbeddings(
     google_api_key=os.getenv("GOOGLE_API_KEY"),
 )
 
-def load_vector_store() -> FAISS | None:
-    index_file = os.path.join(FAISS_INDEX_DIR, "index.faiss")
-    if os.path.exists(index_file):
-        return FAISS.load_local(
-            FAISS_INDEX_DIR,
-            embeddings,
-            allow_dangerous_deserialization=True,
-        )
-    return None
+vector_store = PGVector(
+    embeddings=embeddings,
+    collection_name="agentic_chatbot_docs",
+    connection=PGVECTOR_CONN,
+    use_jsonb=True,
+)
+
 
 def ingest_pdf_to_faiss(pdf_path: str) -> int:
+    """Ingests a PDF into Supabase pgvector (keeps function name for api.py compatibility)."""
     loader = PyPDFLoader(pdf_path)
     documents = loader.load()
 
@@ -56,15 +63,9 @@ def ingest_pdf_to_faiss(pdf_path: str) -> int:
     if not chunks:
         return 0
 
-    existing_store = load_vector_store()
-    if existing_store is not None:
-        existing_store.add_documents(chunks)
-        existing_store.save_local(FAISS_INDEX_DIR)
-    else:
-        vector_store = FAISS.from_documents(chunks, embeddings)
-        vector_store.save_local(FAISS_INDEX_DIR)
-
+    vector_store.add_documents(chunks)
     return len(chunks)
+
 
 # =========================================================
 # 2. DEFINE TOOLS (HITL Purchase + RAG + Web + Math + Weather + Stocks)
@@ -120,16 +121,13 @@ def purchase_stock(symbol: str, quantity: int) -> str:
         f"at current market price."
     )
 
+
 @tool
 def rag_search(query: str) -> str:
     """
-    Search the uploaded PDF documents stored in the local FAISS vector database.
+    Search the uploaded PDF documents stored in the Supabase pgvector database.
     Use this whenever the user asks questions about uploaded files, notes, or document content.
     """
-    vector_store = load_vector_store()
-    if vector_store is None:
-        return "No documents are currently indexed in the FAISS vector database. Please upload a PDF first."
-
     retriever = vector_store.as_retriever(search_type="similarity", search_kwargs={"k": 4})
     retrieved_docs = retriever.invoke(query)
     if not retrieved_docs:
@@ -142,7 +140,9 @@ def rag_search(query: str) -> str:
         formatted_chunks.append(f"[Chunk {i} | Source: {source}, Page: {page}]\n{doc.page_content}")
     return "\n\n---\n\n".join(formatted_chunks)
 
+
 tavily_search_tool = TavilySearch(max_results=3, topic="general")
+
 
 @tool
 def calculator(expression: str) -> str:
@@ -153,6 +153,7 @@ def calculator(expression: str) -> str:
         return f"Calculation Result for `{expression}` = {result}"
     except Exception as e:
         return f"Calculator error for '{expression}': {str(e)}"
+
 
 @tool
 def get_weather(city: str) -> str:
@@ -179,6 +180,7 @@ def get_weather(city: str) -> str:
         )
     except Exception as e:
         return f"Failed to fetch weather for '{city}': {str(e)}"
+
 
 @tool
 def get_stock_price(symbol: str) -> str:
@@ -210,6 +212,7 @@ def get_stock_price(symbol: str) -> str:
         )
     except Exception as e:
         return f"Failed to fetch stock price for '{symbol}': {str(e)}"
+
 
 tools = [purchase_stock, rag_search, tavily_search_tool, calculator, get_weather, get_stock_price]
 
@@ -247,7 +250,7 @@ rr_cycle = itertools.cycle(range(len(llm_pool)))
 SYSTEM_PROMPT = SystemMessage(
     content=(
         "You are a helpful agentic AI assistant with access to tools: `purchase_stock` (requires human approval), "
-        "`rag_search` (searches uploaded PDFs in FAISS), Tavily web search, a scientific calculator, "
+        "`rag_search` (searches uploaded PDFs in Supabase pgvector), Tavily web search, a scientific calculator, "
         "real-time weather, and stock prices. "
         "When the user asks to buy or purchase shares of a company, convert the company name to its stock ticker "
         "(e.g., Apple -> AAPL, Google -> GOOGL, Microsoft -> MSFT) and call `purchase_stock(symbol, quantity)`. "
@@ -256,7 +259,7 @@ SYSTEM_PROMPT = SystemMessage(
 )
 
 # =========================================================
-# 4. BUILD & COMPILE GRAPH WITH SQLITE PERSISTENCE
+# 4. BUILD & COMPILE GRAPH WITH SUPABASE POSTGRES PERSISTENCE
 # =========================================================
 def chatbot_node(state: MessagesState):
     idx = next(rr_cycle)
@@ -279,10 +282,17 @@ def chatbot_node(state: MessagesState):
 
     raise RuntimeError(f"All providers failed. Last error: {last_error}")
 
+
 tool_node = ToolNode(tools)
 
-conn = sqlite3.connect(database="chatbot.db", check_same_thread=False)
-checkpointer = SqliteSaver(conn=conn)
+conn = psycopg.connect(
+    RAW_DB_URL,
+    autocommit=True,
+    prepare_threshold=0,
+    row_factory=dict_row,
+)
+checkpointer = PostgresSaver(conn)
+checkpointer.setup()
 
 builder = StateGraph(MessagesState)
 builder.add_node("chatbot", chatbot_node)
@@ -294,6 +304,7 @@ builder.add_edge("tools", "chatbot")
 
 chatbot = builder.compile(checkpointer=checkpointer)
 
+
 def retrieve_all_threads() -> list[str]:
     all_threads = []
     for checkpoint in checkpointer.list(None):
@@ -302,50 +313,53 @@ def retrieve_all_threads() -> list[str]:
             all_threads.append(tid)
     return all_threads
 
+
 # =========================================================
 # 5. THREAD METADATA (TITLES & DELETION)
 # =========================================================
-conn.execute(
-    """
-    CREATE TABLE IF NOT EXISTS thread_meta (
-        thread_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+with conn.cursor() as cur:
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS thread_meta (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            updated_at TIMESTAMPTZ DEFAULT NOW()
+        )
+        """
     )
-    """
-)
-conn.commit()
 
 
 def get_thread_title(thread_id: str) -> str | None:
-    row = conn.execute(
-        "SELECT title FROM thread_meta WHERE thread_id = ?",
-        (thread_id,),
-    ).fetchone()
-    return row[0] if row else None
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT title FROM thread_meta WHERE thread_id = %s",
+            (thread_id,),
+        )
+        row = cur.fetchone()
+        return row["title"] if row else None
 
 
 def save_thread_title(thread_id: str, title: str) -> None:
     clean_title = title.strip().strip('"').strip("'")[:60] or "New Chat"
-    conn.execute(
-        """
-        INSERT INTO thread_meta (thread_id, title, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(thread_id) DO UPDATE SET
-            title = excluded.title,
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (thread_id, clean_title),
-    )
-    conn.commit()
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO thread_meta (thread_id, title, updated_at)
+            VALUES (%s, %s, NOW())
+            ON CONFLICT(thread_id) DO UPDATE SET
+                title = EXCLUDED.title,
+                updated_at = NOW()
+            """,
+            (thread_id, clean_title),
+        )
 
 
 def touch_thread(thread_id: str) -> None:
-    conn.execute(
-        "UPDATE thread_meta SET updated_at = CURRENT_TIMESTAMP WHERE thread_id = ?",
-        (thread_id,),
-    )
-    conn.commit()
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE thread_meta SET updated_at = NOW() WHERE thread_id = %s",
+            (thread_id,),
+        )
 
 
 def generate_thread_title(user_message: str) -> str:
@@ -371,10 +385,17 @@ def generate_thread_title(user_message: str) -> str:
 def retrieve_all_threads_with_titles() -> list[dict]:
     """Returns threads ordered with most recently active first."""
     all_ids = retrieve_all_threads()
-    meta_rows = conn.execute(
-        "SELECT thread_id, title, updated_at FROM thread_meta"
-    ).fetchall()
-    meta_map = {row[0]: {"title": row[1], "updated_at": row[2]} for row in meta_rows}
+    with conn.cursor() as cur:
+        cur.execute("SELECT thread_id, title, updated_at FROM thread_meta")
+        meta_rows = cur.fetchall()
+
+    meta_map = {
+        row["thread_id"]: {
+            "title": row["title"],
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else "",
+        }
+        for row in meta_rows
+    }
 
     result = []
     for tid in all_ids:
@@ -397,10 +418,8 @@ def retrieve_all_threads_with_titles() -> list[dict]:
 
 def delete_thread_data(thread_id: str) -> None:
     """Deletes LangGraph checkpoints, writes, and metadata for a thread."""
-    conn.execute("DELETE FROM thread_meta WHERE thread_id = ?", (thread_id,))
-    for table in ("checkpoints", "checkpoint_writes", "writes"):
-        try:
-            conn.execute(f"DELETE FROM {table} WHERE thread_id = ?", (thread_id,))
-        except sqlite3.OperationalError:
-            pass
-    conn.commit()
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM thread_meta WHERE thread_id = %s", (thread_id,))
+        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+            cur.execute(f"DELETE FROM {table} WHERE thread_id = %s", (thread_id,))
+
