@@ -51,6 +51,11 @@ interface PendingInterrupt {
   quantity?: number
 }
 
+interface SourceCitation {
+  source: string
+  page: string
+}
+
 function generateThreadId(): string {
   return crypto.randomUUID()
 }
@@ -80,6 +85,27 @@ function parseSseBuffer(buffer: string): {
   }
 
   return { events, remainder }
+}
+
+function extractRagCitations(steps: ToolStep[]): SourceCitation[] {
+  const seen = new Set<string>()
+  const citations: SourceCitation[] = []
+
+  for (const step of steps) {
+    if (step.name !== 'rag_search' || !step.output) continue
+    const regex = /\[Chunk \d+ \| Source: ([^,\]]+), Page: ([^\]]+)\]/g
+    let match: RegExpExecArray | null
+    while ((match = regex.exec(step.output)) !== null) {
+      const source = match[1].trim()
+      const page = match[2].trim()
+      const key = `${source}|${page}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        citations.push({ source, page })
+      }
+    }
+  }
+  return citations
 }
 
 function ToolAccordion({
@@ -685,6 +711,24 @@ export default function App() {
                         <span className="ml-1 inline-block h-4 w-1.5 animate-pulse bg-indigo-400 align-middle" />
                       )}
                     </div>
+                    {!isUser && (() => {
+                      const citations = extractRagCitations(msg.tool_steps)
+                      if (!citations.length) return null
+                      return (
+                        <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-zinc-800/80 pt-2">
+                          {citations.map((c) => (
+                            <span
+                              key={`${c.source}-${c.page}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-300"
+                            >
+                              <FileText className="h-3 w-3" />
+                              <span>{c.source}</span>
+                              <span className="text-indigo-400/70">• p.{c.page}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )
+                    })()}
                     {!isUser && msg.provider && (
                       <div className="mt-2 flex items-center gap-1 text-[11px] text-zinc-500">
                         <Zap className="h-3 w-3 text-amber-400" />
@@ -807,4 +851,3 @@ export default function App() {
     </div>
   )
 }
-
