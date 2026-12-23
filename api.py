@@ -3,7 +3,8 @@ import os
 import shutil
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import requests
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
@@ -13,6 +14,7 @@ from pydantic import BaseModel
 from backend import (
     DOCS_DIR,
     chatbot,
+    current_user_id,
     delete_thread_data,
     generate_thread_title,
     get_thread_title,
@@ -20,11 +22,11 @@ from backend import (
     retrieve_all_threads_with_titles,
     save_thread_title,
     touch_thread,
+    verify_thread_owner,
 )
 
 app = FastAPI(title="Agentic Chatbot API", version="1.0.0")
 
-# Allow React dev servers (Vite/Next) and your deployed frontend origin
 ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -39,6 +41,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
+
+
+# ---------------------------------------------------------
+# Auth Dependency
+# ---------------------------------------------------------
+def get_current_user(authorization: str | None = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token.")
+
+    token = authorization.split(" ", 1)[1].strip()
+    resp = requests.get(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "apikey": SUPABASE_ANON_KEY,
+        },
+        timeout=10,
+    )
+    if resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid or expired session.")
+    return resp.json()
 
 
 # ---------------------------------------------------------
@@ -131,14 +157,15 @@ def sse_event(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
-def stream_graph_events(graph_input: Any, thread_id: str):
+def stream_graph_events(graph_input: Any, thread_id: str, user_id: str):
     config = {
         "configurable": {"thread_id": thread_id},
-        "metadata": {"thread_id": thread_id},
+        "metadata": {"thread_id": thread_id, "user_id": user_id},
         "run_name": "api_chat_turn",
     }
     seen_tool_ids: set[str] = set()
 
+    token = current_user_id.set(user_id)
     try:
         for mode, payload in chatbot.stream(
             graph_input,
@@ -177,7 +204,6 @@ def stream_graph_events(graph_input: Any, thread_id: str):
                     val = interrupts[0].value
                     yield sse_event("interrupt", val if isinstance(val, dict) else {"question": str(val)})
 
-        # Send final provider badge if available
         state = chatbot.get_state(config={"configurable": {"thread_id": thread_id}})
         msgs = state.values.get("messages", [])
         provider = ""
@@ -190,6 +216,8 @@ def stream_graph_events(graph_input: Any, thread_id: str):
         print(f"[Stream error | thread={thread_id}] {type(exc).__name__}: {exc}")
         yield sse_event("error", {"message": "Something went wrong while generating the response."})
         yield sse_event("done", {"provider": ""})
+    finally:
+        current_user_id.reset(token)
 
 
 # ---------------------------------------------------------
@@ -201,12 +229,14 @@ def health():
 
 
 @app.get("/threads")
-def list_threads():
-    return {"threads": retrieve_all_threads_with_titles()}
+def list_threads(user: dict = Depends(get_current_user)):
+    return {"threads": retrieve_all_threads_with_titles(user["id"])}
 
 
 @app.get("/threads/{thread_id}")
-def get_thread(thread_id: str):
+def get_thread(thread_id: str, user: dict = Depends(get_current_user)):
+    if not verify_thread_owner(thread_id, user["id"]):
+        raise HTTPException(status_code=403, detail="Forbidden.")
     state = chatbot.get_state(config={"configurable": {"thread_id": thread_id}})
     messages = state.values.get("messages", []) if state else []
     return {
@@ -217,19 +247,22 @@ def get_thread(thread_id: str):
 
 
 @app.delete("/threads/{thread_id}")
-def delete_thread(thread_id: str):
-    delete_thread_data(thread_id)
+def delete_thread(thread_id: str, user: dict = Depends(get_current_user)):
+    if not delete_thread_data(thread_id, user["id"]):
+        raise HTTPException(status_code=404, detail="Thread not found.")
     return {"deleted": thread_id}
 
 
 @app.post("/chat/stream")
-def chat_stream(req: ChatRequest):
+def chat_stream(req: ChatRequest, user: dict = Depends(get_current_user)):
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    if not verify_thread_owner(req.thread_id, user["id"]):
+        raise HTTPException(status_code=403, detail="Forbidden.")
 
     if not get_thread_title(req.thread_id):
         title = generate_thread_title(req.message)
-        save_thread_title(req.thread_id, title)
+        save_thread_title(req.thread_id, title, user["id"])
     else:
         touch_thread(req.thread_id)
 
@@ -237,6 +270,7 @@ def chat_stream(req: ChatRequest):
         stream_graph_events(
             {"messages": [HumanMessage(content=req.message)]},
             req.thread_id,
+            user["id"],
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -244,7 +278,9 @@ def chat_stream(req: ChatRequest):
 
 
 @app.post("/chat/resume")
-def chat_resume(req: ResumeRequest):
+def chat_resume(req: ResumeRequest, user: dict = Depends(get_current_user)):
+    if not verify_thread_owner(req.thread_id, user["id"]):
+        raise HTTPException(status_code=403, detail="Forbidden.")
     if get_pending_interrupt(req.thread_id) is None:
         raise HTTPException(status_code=409, detail="No pending approval found for this thread.")
 
@@ -252,6 +288,7 @@ def chat_resume(req: ResumeRequest):
         stream_graph_events(
             Command(resume=req.decision),
             req.thread_id,
+            user["id"],
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -259,7 +296,7 @@ def chat_resume(req: ResumeRequest):
 
 
 @app.post("/upload")
-def upload_pdf(file: UploadFile = File(...)):
+def upload_pdf(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
@@ -267,7 +304,7 @@ def upload_pdf(file: UploadFile = File(...)):
     with open(save_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    chunks_indexed = ingest_pdf_to_faiss(save_path)
+    chunks_indexed = ingest_pdf_to_faiss(save_path, user_id=user["id"])
     return {
         "filename": os.path.basename(file.filename),
         "chunks_indexed": chunks_indexed,

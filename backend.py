@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import itertools
 import os
 import numexpr as ne
@@ -31,6 +32,9 @@ PGVECTOR_CONN = RAW_DB_URL.replace("postgres://", "postgresql+psycopg://", 1)
 if PGVECTOR_CONN.startswith("postgresql://"):
     PGVECTOR_CONN = PGVECTOR_CONN.replace("postgresql://", "postgresql+psycopg://", 1)
 
+# Holds the authenticated user's Supabase UUID for the current request/stream
+current_user_id: ContextVar[str | None] = ContextVar("current_user_id", default=None)
+
 # =========================================================
 # 1. EMBEDDINGS & SUPABASE PGVECTOR STORE SETUP
 # =========================================================
@@ -50,8 +54,8 @@ vector_store = PGVector(
 )
 
 
-def ingest_pdf_to_faiss(pdf_path: str) -> int:
-    """Ingests a PDF into Supabase pgvector (keeps function name for api.py compatibility)."""
+def ingest_pdf_to_faiss(pdf_path: str, user_id: str | None = None) -> int:
+    """Ingests a PDF into Supabase pgvector scoped to a specific user_id."""
     loader = PyPDFLoader(pdf_path)
     documents = loader.load()
 
@@ -62,6 +66,11 @@ def ingest_pdf_to_faiss(pdf_path: str) -> int:
     chunks = text_splitter.split_documents(documents)
     if not chunks:
         return 0
+
+    uid = user_id or current_user_id.get()
+    if uid:
+        for chunk in chunks:
+            chunk.metadata["user_id"] = uid
 
     vector_store.add_documents(chunks)
     return len(chunks)
@@ -128,10 +137,18 @@ def rag_search(query: str) -> str:
     Search the uploaded PDF documents stored in the Supabase pgvector database.
     Use this whenever the user asks questions about uploaded files, notes, or document content.
     """
-    retriever = vector_store.as_retriever(search_type="similarity", search_kwargs={"k": 4})
+    uid = current_user_id.get()
+    search_kwargs: dict = {"k": 4}
+    if uid:
+        search_kwargs["filter"] = {"user_id": uid}
+
+    retriever = vector_store.as_retriever(
+        search_type="similarity",
+        search_kwargs=search_kwargs,
+    )
     retrieved_docs = retriever.invoke(query)
     if not retrieved_docs:
-        return "No relevant passages found in the stored documents for that query."
+        return "No relevant passages found in your uploaded documents for that query."
 
     formatted_chunks = []
     for i, doc in enumerate(retrieved_docs, 1):
@@ -305,28 +322,22 @@ builder.add_edge("tools", "chatbot")
 chatbot = builder.compile(checkpointer=checkpointer)
 
 
-def retrieve_all_threads() -> list[str]:
-    all_threads = []
-    for checkpoint in checkpointer.list(None):
-        tid = checkpoint.config["configurable"]["thread_id"]
-        if tid not in all_threads:
-            all_threads.append(tid)
-    return all_threads
-
-
 # =========================================================
-# 5. THREAD METADATA (TITLES & DELETION)
+# 5. THREAD METADATA (TITLES, OWNERSHIP & DELETION)
 # =========================================================
 with conn.cursor() as cur:
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS thread_meta (
             thread_id TEXT PRIMARY KEY,
+            user_id TEXT,
             title TEXT NOT NULL,
             updated_at TIMESTAMPTZ DEFAULT NOW()
         )
         """
     )
+    # Safely migrate existing table if it was created before user_id existed
+    cur.execute("ALTER TABLE thread_meta ADD COLUMN IF NOT EXISTS user_id TEXT")
 
 
 def get_thread_title(thread_id: str) -> str | None:
@@ -339,18 +350,32 @@ def get_thread_title(thread_id: str) -> str | None:
         return row["title"] if row else None
 
 
-def save_thread_title(thread_id: str, title: str) -> None:
+def verify_thread_owner(thread_id: str, user_id: str) -> bool:
+    """Returns True if the thread belongs to user_id, or doesn't exist yet."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT user_id FROM thread_meta WHERE thread_id = %s",
+            (thread_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return True
+        return row["user_id"] == user_id
+
+
+def save_thread_title(thread_id: str, title: str, user_id: str) -> None:
     clean_title = title.strip().strip('"').strip("'")[:60] or "New Chat"
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO thread_meta (thread_id, title, updated_at)
-            VALUES (%s, %s, NOW())
+            INSERT INTO thread_meta (thread_id, user_id, title, updated_at)
+            VALUES (%s, %s, %s, NOW())
             ON CONFLICT(thread_id) DO UPDATE SET
                 title = EXCLUDED.title,
                 updated_at = NOW()
+            WHERE thread_meta.user_id = EXCLUDED.user_id
             """,
-            (thread_id, clean_title),
+            (thread_id, user_id, clean_title),
         )
 
 
@@ -382,44 +407,40 @@ def generate_thread_title(user_message: str) -> str:
         return user_message[:35].strip() + ("..." if len(user_message) > 35 else "")
 
 
-def retrieve_all_threads_with_titles() -> list[dict]:
-    """Returns threads ordered with most recently active first."""
-    all_ids = retrieve_all_threads()
+def retrieve_all_threads_with_titles(user_id: str) -> list[dict]:
+    """Returns only threads belonging to user_id, ordered newest first."""
     with conn.cursor() as cur:
-        cur.execute("SELECT thread_id, title, updated_at FROM thread_meta")
+        cur.execute(
+            """
+            SELECT thread_id, title, updated_at
+            FROM thread_meta
+            WHERE user_id = %s
+            ORDER BY updated_at DESC
+            """,
+            (user_id,),
+        )
         meta_rows = cur.fetchall()
 
-    meta_map = {
-        row["thread_id"]: {
+    return [
+        {
+            "id": row["thread_id"],
             "title": row["title"],
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else "",
         }
         for row in meta_rows
-    }
-
-    result = []
-    for tid in all_ids:
-        if tid in meta_map:
-            result.append({
-                "id": tid,
-                "title": meta_map[tid]["title"],
-                "updated_at": meta_map[tid]["updated_at"],
-            })
-        else:
-            result.append({
-                "id": tid,
-                "title": f"Chat {tid[:8]}",
-                "updated_at": "",
-            })
-
-    result.sort(key=lambda x: x["updated_at"] or "", reverse=True)
-    return result
+    ]
 
 
-def delete_thread_data(thread_id: str) -> None:
-    """Deletes LangGraph checkpoints, writes, and metadata for a thread."""
+def delete_thread_data(thread_id: str, user_id: str) -> bool:
+    """Deletes thread checkpoints and metadata only if owned by user_id."""
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM thread_meta WHERE thread_id = %s", (thread_id,))
+        cur.execute(
+            "DELETE FROM thread_meta WHERE thread_id = %s AND user_id = %s",
+            (thread_id, user_id),
+        )
+        if cur.rowcount == 0:
+            return False
         for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
             cur.execute(f"DELETE FROM {table} WHERE thread_id = %s", (thread_id,))
+    return True
 

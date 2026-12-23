@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -8,6 +9,7 @@ import {
   ChevronRight,
   FileText,
   Loader2,
+  LogOut,
   Menu,
   MessageSquare,
   Plus,
@@ -19,6 +21,8 @@ import {
   X,
   Zap,
 } from 'lucide-react'
+import { supabase } from './supabase'
+import { AuthScreen } from './AuthScreen'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
 
@@ -155,6 +159,9 @@ function ToolAccordion({
 }
 
 export default function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const [authReady, setAuthReady] = useState(false)
+
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [threads, setThreads] = useState<ThreadItem[]>([])
   const [threadId, setThreadId] = useState<string>(() => generateThreadId())
@@ -170,15 +177,41 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
 
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session)
+      setAuthReady(true)
+    })
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, next) => {
+      setSession(next)
+      if (!next) {
+        setThreads([])
+        setMessages([])
+        setPendingInterrupt(null)
+        setIndexedFiles([])
+        setThreadId(generateThreadId())
+      }
+    })
+    return () => listener.subscription.unsubscribe()
+  }, [])
+
+  const authHeaders = (extra: Record<string, string> = {}) => ({
+    Authorization: `Bearer ${session?.access_token || ''}`,
+    ...extra,
+  })
+
   // Auto-scroll to bottom on new messages/tokens
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, pendingInterrupt, isStreaming])
 
-  // Load saved threads from FastAPI on mount
+  // Load saved threads from FastAPI when authenticated
   const fetchThreads = async () => {
+    if (!session) return
     try {
-      const res = await fetch(`${API_URL}/threads`)
+      const res = await fetch(`${API_URL}/threads`, {
+        headers: authHeaders(),
+      })
       if (!res.ok) return
       const data = await res.json()
       setThreads(data.threads || [])
@@ -188,14 +221,19 @@ export default function App() {
   }
 
   useEffect(() => {
-    fetchThreads()
-  }, [])
+    if (session) {
+      fetchThreads()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.user.id])
 
   const loadThread = async (tid: string) => {
     setErrorBanner(null)
     setThreadId(tid)
     try {
-      const res = await fetch(`${API_URL}/threads/${tid}`)
+      const res = await fetch(`${API_URL}/threads/${tid}`, {
+        headers: authHeaders(),
+      })
       if (!res.ok) return
       const data = await res.json()
       setMessages(data.messages || [])
@@ -205,14 +243,12 @@ export default function App() {
     }
   }
 
-  const handleDeleteThread = async (
-    e: React.MouseEvent,
-    tid: string
-  ) => {
+  const handleDeleteThread = async (e: React.MouseEvent, tid: string) => {
     e.stopPropagation()
     try {
       const res = await fetch(`${API_URL}/threads/${tid}`, {
         method: 'DELETE',
+        headers: authHeaders(),
       })
       if (!res.ok) return
       setThreads((prev) => prev.filter((t) => t.id !== tid))
@@ -249,7 +285,6 @@ export default function App() {
     const decoder = new TextDecoder()
     let buffer = ''
 
-    // Append empty assistant placeholder to stream into
     setMessages((prev) => [
       ...prev,
       { role: 'assistant', content: '', provider: '', tool_steps: [] },
@@ -334,7 +369,6 @@ export default function App() {
       }
     }
 
-    // Remove completely empty assistant placeholder if paused cleanly on interrupt
     setMessages((prev) => {
       if (prev.length === 0) return prev
       const last = prev[prev.length - 1]
@@ -369,7 +403,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_URL}/chat/stream`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ thread_id: threadId, message: trimmed }),
       })
       await consumeSseStream(res)
@@ -394,7 +428,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_URL}/chat/resume`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ thread_id: threadId, decision }),
       })
       await consumeSseStream(res)
@@ -421,6 +455,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_URL}/upload`, {
         method: 'POST',
+        headers: authHeaders(),
         body: formData,
       })
       if (!res.ok) {
@@ -434,7 +469,7 @@ export default function App() {
         ...prev,
         {
           role: 'assistant',
-          content: `Indexed **${data.filename}** (${data.chunks_indexed} chunks stored in FAISS). You can now ask questions about it.`,
+          content: `Indexed **${data.filename}** (${data.chunks_indexed} chunks stored in your private pgvector space). You can now ask questions about it.`,
           tool_steps: [],
         },
       ])
@@ -446,6 +481,9 @@ export default function App() {
       setUploading(false)
     }
   }
+
+  if (!authReady) return null
+  if (!session) return <AuthScreen />
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
@@ -534,11 +572,22 @@ export default function App() {
             })}
           </div>
         </div>
+
+        <div className="border-t border-zinc-800 p-3">
+          <button
+            type="button"
+            onClick={() => supabase.auth.signOut()}
+            title="Sign out"
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <LogOut className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{session.user.email}</span>
+          </button>
+        </div>
       </aside>
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Header */}
         <header className="flex h-14 items-center justify-between border-b border-zinc-800 bg-zinc-950/80 px-4 backdrop-blur">
           <div className="flex items-center gap-3">
             {!sidebarOpen && (
@@ -563,7 +612,6 @@ export default function App() {
           </span>
         </header>
 
-        {/* Chat Messages */}
         <main className="flex-1 overflow-y-auto px-4 py-6">
           <div className="mx-auto max-w-3xl space-y-6">
             {messages.length === 0 && !pendingInterrupt && (
@@ -654,7 +702,6 @@ export default function App() {
               )
             })}
 
-            {/* HITL Approval Card */}
             {pendingInterrupt && (
               <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4">
                 <div className="flex items-start gap-3">
@@ -701,7 +748,6 @@ export default function App() {
           </div>
         </main>
 
-        {/* Bottom Input Bar */}
         <footer className="border-t border-zinc-800 bg-zinc-950 p-4">
           <form
             onSubmit={(e) => {
@@ -761,3 +807,4 @@ export default function App() {
     </div>
   )
 }
+
